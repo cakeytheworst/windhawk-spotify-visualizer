@@ -2,7 +2,7 @@
 // @id              spotify-taskbar-visualizer
 // @name            Spotify Taskbar Visualizer
 // @description     Ports the custom Rainmeter SpotifyVisualizer (per-process WASAPI loopback, BPM-synced 3-band Tri-Lines, Vencord floating bars, spectrum bars, and album-art colors) into the Windows 11 taskbar next to the window icons on a single monitor.
-// @version         1.1.0
+// @version         1.1.1
 // @author          cakeytheworst
 // @github          https://github.com/cakeytheworst
 // @include         explorer.exe
@@ -1848,6 +1848,14 @@ static DispatcherTimer g_timer{nullptr};
 static winrt::event_token g_layoutToken{};
 static bool g_hasLayoutToken = false;
 
+// Space-reservation state so the visualizer never overlaps left-aligned or crowded labeled icons
+static FrameworkElement g_pushedLeftElem{nullptr};
+static Thickness g_pushedLeftOrigMargin{0, 0, 0, 0};
+static bool g_hasPushedLeft = false;
+static FrameworkElement g_pushedRepeater{nullptr};
+static Thickness g_pushedRepeaterOrigMargin{0, 0, 0, 0};
+static bool g_hasPushedRepeater = false;
+
 static double g_totalWidth = 151.0;
 static double g_vizWidth = 151.0;
 static double g_vizHeight = 32.0;
@@ -2014,9 +2022,26 @@ static bool SyncStyleFromTaskbarStyler() {
     }
 }
 
+static void RestoreLeftPush() {
+    if (g_hasPushedLeft && g_pushedLeftElem) {
+        try { g_pushedLeftElem.Margin(g_pushedLeftOrigMargin); } catch (...) {}
+    }
+    g_pushedLeftElem = nullptr;
+    g_hasPushedLeft = false;
+}
+
+static void RestoreRepeaterPush() {
+    if (g_hasPushedRepeater && g_pushedRepeater) {
+        try { g_pushedRepeater.Margin(g_pushedRepeaterOrigMargin); } catch (...) {}
+    }
+    g_pushedRepeater = nullptr;
+    g_hasPushedRepeater = false;
+}
+
 static void CollectTaskbarRepeaterBounds(DependencyObject const& repeater, UIElement const& relativeTo,
                                          double& minIconX, double& maxIconX,
-                                         double& pinnedLeftMaxX) {
+                                         double& pinnedLeftMaxX,
+                                         FrameworkElement& leftmostTaskBtn) {
     if (!repeater) return;
 
     struct ItemRect {
@@ -2041,7 +2066,10 @@ static void CollectTaskbarRepeaterBounds(DependencyObject const& repeater, UIEle
             bool isTaskBtn = (cls == L"Taskbar.TaskListButton");
             items.push_back({left, right, isTaskBtn});
             if (isTaskBtn) {
-                if (left < minIconX) minIconX = left;
+                if (left < minIconX) {
+                    minIconX = left;
+                    leftmostTaskBtn = child;
+                }
                 if (right > maxIconX) maxIconX = right;
             }
         } catch (...) {}
@@ -2050,7 +2078,6 @@ static void CollectTaskbarRepeaterBounds(DependencyObject const& repeater, UIEle
     // Detect Start button (and any other system buttons) pinned to the left by "Start button always on the left"
     for (const auto& it : items) {
         if (it.isTaskButton) continue;
-        // Any visible system button sitting to the left of the centered window icons
         if (minIconX < 1e8 && it.right <= minIconX + 2.0) {
             if (it.right > pinnedLeftMaxX) pinnedLeftMaxX = it.right;
         } else if (minIconX >= 1e8 && it.left < 160.0) {
@@ -2062,13 +2089,20 @@ static void CollectTaskbarRepeaterBounds(DependencyObject const& repeater, UIEle
 static void UpdateVisualizerPosition() {
     if (!g_rootGrid || !g_vizContainer || g_unloading) return;
     try {
+        if (g_vizContainer.Visibility() != Visibility::Visible) {
+            RestoreLeftPush();
+            RestoreRepeaterPush();
+            return;
+        }
+
         auto repeater = FindChildByName(g_rootGrid, L"TaskbarFrameRepeater", 8);
         if (!repeater) return;
 
         double minX = 1e9;
         double maxX = -1e9;
         double pinnedLeftMaxX = 0.0;
-        CollectTaskbarRepeaterBounds(repeater, g_rootGrid, minX, maxX, pinnedLeftMaxX);
+        FrameworkElement leftmostTaskBtn{nullptr};
+        CollectTaskbarRepeaterBounds(repeater, g_rootGrid, minX, maxX, pinnedLeftMaxX, leftmostTaskBtn);
 
         if (maxX <= 0.0 || minX >= 1e8) {
             auto pt = repeater.TransformToVisual(g_rootGrid).TransformPoint({0, 0});
@@ -2079,7 +2113,7 @@ static void UpdateVisualizerPosition() {
         double gap = static_cast<double>(g_settings.gapFromIcons);
         double leftSafe = (pinnedLeftMaxX > 0.0) ? (pinnedLeftMaxX + std::max(4.0, gap)) : 4.0;
 
-        // Compute right safe boundary before SystemTrayFrameGrid
+        // Compute right safe boundary before SystemTrayFrameGrid / clock
         double rightSafe = g_rootGrid.ActualWidth() - 4.0;
         if (auto rootContent = g_rootGrid.XamlRoot().Content().try_as<FrameworkElement>()) {
             if (auto tray = FindChildByName(rootContent, L"SystemTrayFrameGrid", 12)) {
@@ -2092,19 +2126,75 @@ static void UpdateVisualizerPosition() {
             }
         }
 
+        auto applyLeftPush = [&](double neededExtraLeft) {
+            if (neededExtraLeft <= 0.5 || !leftmostTaskBtn) {
+                RestoreLeftPush();
+                return;
+            }
+            if (!g_hasPushedLeft || g_pushedLeftElem != leftmostTaskBtn) {
+                RestoreLeftPush();
+                g_pushedLeftElem = leftmostTaskBtn;
+                g_pushedLeftOrigMargin = leftmostTaskBtn.Margin();
+                g_hasPushedLeft = true;
+            }
+            auto curM = leftmostTaskBtn.Margin();
+            double desiredLeft = g_pushedLeftOrigMargin.Left + neededExtraLeft;
+            if (std::abs(curM.Left - desiredLeft) > 0.5) {
+                Thickness m = g_pushedLeftOrigMargin;
+                m.Left = desiredLeft;
+                leftmostTaskBtn.Margin(m);
+            }
+        };
+
+        double curExtraLeft = 0.0;
+        if (g_hasPushedLeft && g_pushedLeftElem && leftmostTaskBtn && g_pushedLeftElem == leftmostTaskBtn) {
+            curExtraLeft = std::max(0.0, leftmostTaskBtn.Margin().Left - g_pushedLeftOrigMargin.Left);
+        }
+        double naturalMinX = minX - curExtraLeft;
+
         double targetX = 0.0;
         if (g_settings.side == L"after_start") {
+            RestoreRepeaterPush();
             targetX = leftSafe + static_cast<double>(g_settings.offsetX);
-            if (minX < 1e8 && targetX + g_totalWidth > minX - gap) {
-                targetX = std::max(4.0, minX - g_totalWidth - gap);
-            }
+            double requiredIconX = targetX + g_totalWidth + std::max(4.0, gap);
+            double neededExtra = std::max(0.0, requiredIconX - naturalMinX);
+            applyLeftPush(neededExtra);
         } else if (g_settings.side == L"left") {
-            targetX = minX - g_totalWidth - gap + static_cast<double>(g_settings.offsetX);
-            if (targetX < leftSafe) targetX = leftSafe;
+            RestoreRepeaterPush();
+            double desiredX = naturalMinX - g_totalWidth - gap + static_cast<double>(g_settings.offsetX);
+            if (desiredX < leftSafe) {
+                double neededExtra = leftSafe - desiredX;
+                applyLeftPush(neededExtra);
+                targetX = leftSafe;
+            } else {
+                applyLeftPush(0.0);
+                targetX = desiredX;
+            }
         } else {
-            targetX = maxX + gap + static_cast<double>(g_settings.offsetX);
-            if (rightSafe > g_totalWidth && targetX + g_totalWidth > rightSafe) {
-                targetX = rightSafe - g_totalWidth;
+            RestoreLeftPush();
+            double desiredX = maxX + gap + static_cast<double>(g_settings.offsetX);
+            bool crowded = (desiredX + g_totalWidth > rightSafe);
+            if (crowded) {
+                if (!g_hasPushedRepeater || g_pushedRepeater != repeater) {
+                    RestoreRepeaterPush();
+                    g_pushedRepeater = repeater;
+                    g_pushedRepeaterOrigMargin = repeater.Margin();
+                    g_hasPushedRepeater = true;
+                }
+                double reserveRight = g_totalWidth + std::max(4.0, gap) + 4.0;
+                auto curM = repeater.Margin();
+                double desiredRight = g_pushedRepeaterOrigMargin.Right + reserveRight;
+                if (std::abs(curM.Right - desiredRight) > 0.5) {
+                    Thickness m = g_pushedRepeaterOrigMargin;
+                    m.Right = desiredRight;
+                    repeater.Margin(m);
+                }
+                targetX = std::max(leftSafe, rightSafe - g_totalWidth);
+            } else {
+                if (g_hasPushedRepeater && (desiredX + g_totalWidth < rightSafe - 28.0)) {
+                    RestoreRepeaterPush();
+                }
+                targetX = desiredX;
             }
         }
 
@@ -2247,6 +2337,8 @@ static void ApplyIdleMorphVisuals(double t) {
 }
 
 static void RemoveVisualizerFromUI() {
+    RestoreLeftPush();
+    RestoreRepeaterPush();
     if (g_timer) {
         try { g_timer.Stop(); } catch (...) {}
         g_timer = nullptr;
