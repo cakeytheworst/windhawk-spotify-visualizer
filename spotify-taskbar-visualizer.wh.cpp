@@ -2,7 +2,7 @@
 // @id              spotify-taskbar-visualizer
 // @name            Spotify Taskbar Visualizer
 // @description     Ports the custom Rainmeter SpotifyVisualizer (per-process WASAPI loopback, BPM-synced 3-band Tri-Lines, Vencord floating bars, spectrum bars, and album-art colors) into the Windows 11 taskbar next to the window icons on a single monitor.
-// @version         1.0.0
+// @version         1.1.0
 // @author          cakeytheworst
 // @github          https://github.com/cakeytheworst
 // @include         explorer.exe
@@ -907,6 +907,8 @@ private:
         size_t fluxIdx = 0;
         std::vector<float> ibiHistory;
         ibiHistory.reserve(12);
+        float pendingShiftBpm = 0.0f;
+        int pendingShiftCount = 0;
         auto lastBeatTime = std::chrono::steady_clock::now() - std::chrono::milliseconds(500);
         float estimatedBpm = 120.0f;
         float beatPhase = 0.0f;
@@ -1076,18 +1078,50 @@ private:
                     }
 
                     float msSinceLastBeat = std::chrono::duration<float, std::milli>(now - lastBeatTime).count();
-                    if (flux > onsetThresh && msSinceLastBeat >= 270.0f) {
-                        if (msSinceLastBeat <= 1100.0f) {
+                    if (msSinceLastBeat > 1800.0f && !ibiHistory.empty()) {
+                        // Breakdown / stop: clear old tempo history so the next drop locks immediately
+                        ibiHistory.clear();
+                        pendingShiftCount = 0;
+                        pendingShiftBpm = 0.0f;
+                    }
+                    if (flux > onsetThresh && msSinceLastBeat >= 220.0f) {
+                        if (msSinceLastBeat <= 1200.0f) {
                             float instBpm = 60000.0f / msSinceLastBeat;
-                            while (instBpm < 75.0f) instBpm *= 2.0f;
-                            while (instBpm > 185.0f) instBpm *= 0.5f;
-                            if (ibiHistory.size() >= 10) ibiHistory.erase(ibiHistory.begin());
-                            ibiHistory.push_back(instBpm);
-                            if (ibiHistory.size() >= 3) {
-                                sortedIbi = ibiHistory;
-                                std::sort(sortedIbi.begin(), sortedIbi.end());
-                                float medianBpm = sortedIbi[sortedIbi.size() / 2];
-                                estimatedBpm = estimatedBpm * 0.80f + medianBpm * 0.20f;
+                            while (instBpm < 65.0f) instBpm *= 2.0f;
+                            while (instBpm > 220.0f) instBpm *= 0.5f;
+
+                            bool bigShift = !ibiHistory.empty() &&
+                                (std::fabs(instBpm - estimatedBpm) / std::max(1.0f, estimatedBpm) > 0.12f);
+
+                            if (bigShift) {
+                                if (pendingShiftCount > 0 &&
+                                    std::fabs(instBpm - pendingShiftBpm) / std::max(1.0f, pendingShiftBpm) <= 0.10f) {
+                                    pendingShiftBpm = 0.5f * (pendingShiftBpm + instBpm);
+                                    pendingShiftCount++;
+                                    if (pendingShiftCount >= 2) {
+                                        // Confirmed mid-song BPM switch: snap immediately
+                                        estimatedBpm = pendingShiftBpm;
+                                        ibiHistory.assign(2, estimatedBpm);
+                                        pendingShiftCount = 0;
+                                        pendingShiftBpm = 0.0f;
+                                    }
+                                } else {
+                                    pendingShiftBpm = instBpm;
+                                    pendingShiftCount = 1;
+                                }
+                            } else {
+                                pendingShiftCount = 0;
+                                pendingShiftBpm = 0.0f;
+                                if (ibiHistory.size() >= 6) ibiHistory.erase(ibiHistory.begin());
+                                ibiHistory.push_back(instBpm);
+                                if (ibiHistory.size() == 2) {
+                                    estimatedBpm = 0.5f * (ibiHistory[0] + ibiHistory[1]);
+                                } else if (ibiHistory.size() >= 3) {
+                                    sortedIbi = ibiHistory;
+                                    std::sort(sortedIbi.begin(), sortedIbi.end());
+                                    float medianBpm = sortedIbi[sortedIbi.size() / 2];
+                                    estimatedBpm = estimatedBpm * 0.65f + medianBpm * 0.35f;
+                                }
                             }
                         }
                         lastBeatTime = now;

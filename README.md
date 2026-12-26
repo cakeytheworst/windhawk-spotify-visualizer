@@ -7,7 +7,7 @@ Ported from a custom Rainmeter `SpotifyVisualizer` (`ProcessAudio` + `SongColors
 ## Features
 
 - **Per-process WASAPI Loopback**: Captures audio directly from `Spotify.exe` (or any process name you configure; leave blank for system audio).
-- **Real-Time Audio DSP**: 1024-point Hann-windowed FFT, 3-band crossover (`<260 Hz`, `260–2800 Hz`, `>2800 Hz`), bass-onset BPM tracker with dual phase-locked beat oscillators, volume normalization, and zero-CPU idle sleep.
+- **Real-Time Audio DSP**: 1024-point Hann-windowed FFT, 3-band crossover (`<260 Hz`, `260–2800 Hz`, `>2800 Hz`), rhythm-game-ready bass-onset BPM tracker (`65–220 BPM` range, instant snap on mid-song BPM switches, and breakdown resets) with dual phase-locked beat oscillators, volume normalization, and zero-CPU idle sleep.
 - **Dual-Layer Visualizer Styles**:
   - **3-Band Tri-Lines** (default primary layer)
   - **Vencord Floating Bars** (default Mix layer)
