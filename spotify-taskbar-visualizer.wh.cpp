@@ -2,7 +2,7 @@
 // @id              spotify-taskbar-visualizer
 // @name            Spotify Taskbar Visualizer
 // @description     Ports the custom Rainmeter SpotifyVisualizer (per-process WASAPI loopback, BPM-synced 3-band Tri-Lines, Vencord floating bars, spectrum bars, and album-art colors) into the Windows 11 taskbar next to the window icons on a single monitor.
-// @version         1.1.1
+// @version         1.1.2
 // @author          cakeytheworst
 // @github          https://github.com/cakeytheworst
 // @include         explorer.exe
@@ -691,36 +691,40 @@ private:
     }
 
     void threadMain() {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        bool comInited = SUCCEEDED(hr);
+        try {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool comInited = SUCCEEDED(hr);
 
-        HMODULE hMmdev = LoadLibraryW(L"mmdevapi.dll");
-        auto pActivate = hMmdev
-            ? reinterpret_cast<FnActivateAudioInterfaceAsync>(
-                GetProcAddress(hMmdev, "ActivateAudioInterfaceAsync"))
-            : nullptr;
+            HMODULE hMmdev = LoadLibraryW(L"mmdevapi.dll");
+            auto pActivate = hMmdev
+                ? reinterpret_cast<FnActivateAudioInterfaceAsync>(
+                    GetProcAddress(hMmdev, "ActivateAudioInterfaceAsync"))
+                : nullptr;
 
-        while (!stopFlag_.load(std::memory_order_relaxed)) {
-            if (!cfg_.processName.empty()) {
-                DWORD pid = FindRootProcessPid(cfg_.processName);
-                if (pid == 0 || !pActivate) {
-                    clearOutputs();
-                    WaitForSingleObject(stopEvent_, 1000);
-                    continue;
+            while (!stopFlag_.load(std::memory_order_relaxed)) {
+                try {
+                    if (!cfg_.processName.empty()) {
+                        DWORD pid = FindRootProcessPid(cfg_.processName);
+                        if (pid == 0 || !pActivate) {
+                            clearOutputs();
+                            WaitForSingleObject(stopEvent_, 1000);
+                            continue;
+                        }
+                        runProcessLoopback(pid, pActivate);
+                    } else {
+                        runSystemLoopback();
+                    }
+                } catch (...) {}
+
+                clearOutputs();
+                if (!stopFlag_.load(std::memory_order_relaxed)) {
+                    WaitForSingleObject(stopEvent_, 800);
                 }
-                runProcessLoopback(pid, pActivate);
-            } else {
-                runSystemLoopback();
             }
 
-            clearOutputs();
-            if (!stopFlag_.load(std::memory_order_relaxed)) {
-                WaitForSingleObject(stopEvent_, 800);
-            }
-        }
-
-        if (hMmdev) FreeLibrary(hMmdev);
-        if (comInited) CoUninitialize();
+            if (hMmdev) FreeLibrary(hMmdev);
+            if (comInited) CoUninitialize();
+        } catch (...) {}
     }
 
     void runProcessLoopback(DWORD pid, FnActivateAudioInterfaceAsync pActivate) {
@@ -1532,64 +1536,75 @@ static bool ExtractPaletteFromImageBytes(const std::vector<BYTE>& bytes, RgbColo
 }
 
 static void CoverColorThreadMain() {
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    std::wstring lastKey;
+    bool apartmentInited = false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        apartmentInited = true;
+    } catch (...) {
+        return;
+    }
 
-    while (!g_coverStop.load(std::memory_order_relaxed)) {
-        if (g_settings.mixFollowCover) {
-            try {
-                auto mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                if (mgr) {
-                    GlobalSystemMediaTransportControlsSession session{nullptr};
-                    auto sessions = mgr.GetSessions();
-                    for (uint32_t i = 0; i < sessions.Size(); ++i) {
-                        auto s = sessions.GetAt(i);
-                        std::wstring id = s.SourceAppUserModelId().c_str();
-                        std::wstring low = id;
-                        for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
-                        if (low.find(L"spotify") != std::wstring::npos) {
-                            session = s;
-                            break;
+    try {
+        std::wstring lastKey;
+
+        while (!g_coverStop.load(std::memory_order_relaxed)) {
+            if (g_settings.mixFollowCover) {
+                try {
+                    auto mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+                    if (mgr) {
+                        GlobalSystemMediaTransportControlsSession session{nullptr};
+                        auto sessions = mgr.GetSessions();
+                        for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                            auto s = sessions.GetAt(i);
+                            std::wstring id = s.SourceAppUserModelId().c_str();
+                            std::wstring low = id;
+                            for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
+                            if (low.find(L"spotify") != std::wstring::npos) {
+                                session = s;
+                                break;
+                            }
                         }
-                    }
-                    if (!session) session = mgr.GetCurrentSession();
-                    if (session) {
-                        auto props = session.TryGetMediaPropertiesAsync().get();
-                        if (props) {
-                            std::wstring key = std::wstring(props.Artist().c_str()) + L"||" +
-                                               std::wstring(props.Title().c_str()) + L"||" +
-                                               std::wstring(props.AlbumTitle().c_str());
-                            if (!key.empty() && key != lastKey && props.Thumbnail()) {
-                                auto stream = props.Thumbnail().OpenReadAsync().get();
-                                if (stream && stream.Size() > 0 && stream.Size() < 10 * 1024 * 1024) {
-                                    uint32_t len = static_cast<uint32_t>(stream.Size());
-                                    DataReader reader(stream);
-                                    reader.LoadAsync(len).get();
-                                    std::vector<BYTE> bytes(len);
-                                    reader.ReadBytes(bytes);
-                                    reader.Close();
+                        if (!session) session = mgr.GetCurrentSession();
+                        if (session) {
+                            auto props = session.TryGetMediaPropertiesAsync().get();
+                            if (props) {
+                                std::wstring key = std::wstring(props.Artist().c_str()) + L"||" +
+                                                   std::wstring(props.Title().c_str()) + L"||" +
+                                                   std::wstring(props.AlbumTitle().c_str());
+                                if (!key.empty() && key != lastKey && props.Thumbnail()) {
+                                    auto stream = props.Thumbnail().OpenReadAsync().get();
+                                    if (stream && stream.Size() > 0 && stream.Size() < 10 * 1024 * 1024) {
+                                        uint32_t len = static_cast<uint32_t>(stream.Size());
+                                        DataReader reader(stream);
+                                        reader.LoadAsync(len).get();
+                                        std::vector<BYTE> bytes(len);
+                                        reader.ReadBytes(bytes);
+                                        reader.Close();
 
-                                    RgbColor pal[3];
-                                    if (ExtractPaletteFromImageBytes(bytes, pal)) {
-                                        std::lock_guard<std::mutex> lk(g_coverColorMtx);
-                                        g_coverColors[0] = pal[0];
-                                        g_coverColors[1] = pal[1];
-                                        g_coverColors[2] = pal[2];
-                                        g_coverColorsDirty.store(true, std::memory_order_release);
-                                        lastKey = key;
+                                        RgbColor pal[3];
+                                        if (ExtractPaletteFromImageBytes(bytes, pal)) {
+                                            std::lock_guard<std::mutex> lk(g_coverColorMtx);
+                                            g_coverColors[0] = pal[0];
+                                            g_coverColors[1] = pal[1];
+                                            g_coverColors[2] = pal[2];
+                                            g_coverColorsDirty.store(true, std::memory_order_release);
+                                            lastKey = key;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            } catch (...) {}
+                } catch (...) {}
+            }
+
+            WaitForSingleObject(g_coverStopEvent, 2500);
         }
+    } catch (...) {}
 
-        WaitForSingleObject(g_coverStopEvent, 2500);
+    if (apartmentInited) {
+        try { winrt::uninit_apartment(); } catch (...) {}
     }
-
-    winrt::uninit_apartment();
 }
 
 // -----------------------------------------------------------------------------
@@ -1617,7 +1632,7 @@ static bool RunFromWindowThread(HWND hWnd, WindowThreadProc proc, void* param) {
     DWORD tid = GetWindowThreadProcessId(hWnd, nullptr);
     if (!tid) return false;
     if (tid == GetCurrentThreadId()) {
-        proc(param);
+        try { proc(param); } catch (...) {}
         return true;
     }
     HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC,
@@ -1627,7 +1642,7 @@ static bool RunFromWindowThread(HWND hWnd, WindowThreadProc proc, void* param) {
                 static const UINT kM = RegisterWindowMessageW(L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
                 if (cwp->message == kM) {
                     auto* p = reinterpret_cast<Payload*>(cwp->lParam);
-                    p->proc(p->param);
+                    try { p->proc(p->param); } catch (...) {}
                 }
             }
             return CallNextHookEx(nullptr, code, w, l);
@@ -1832,6 +1847,7 @@ static Grid FindTaskbarRootGrid(FrameworkElement const& root) {
 static constexpr wchar_t kContainerName[] = L"SpotifyTaskbarVisualizerRoot";
 
 static std::atomic<bool> g_unloading{false};
+static std::atomic<bool> g_afterInitDone{false};
 static HWND g_taskbarWnd = nullptr;
 static std::unique_ptr<CaptureSession> g_capture;
 
@@ -1899,27 +1915,29 @@ static Color MakeColor(uint8_t a, RgbColor c) {
 }
 
 static void RefreshMixBrushesFromPalette() {
-    RgbColor c0 = g_settings.mixColor;
-    RgbColor c1 = g_settings.mixColor;
-    RgbColor c2 = g_settings.mixColor;
-    if (g_settings.mixFollowCover) {
-        std::lock_guard<std::mutex> lk(g_coverColorMtx);
-        c0 = g_coverColors[0];
-        c1 = g_coverColors[1];
-        c2 = g_coverColors[2];
-    }
+    try {
+        RgbColor c0 = g_settings.mixColor;
+        RgbColor c1 = g_settings.mixColor;
+        RgbColor c2 = g_settings.mixColor;
+        if (g_settings.mixFollowCover) {
+            std::lock_guard<std::mutex> lk(g_coverColorMtx);
+            c0 = g_coverColors[0];
+            c1 = g_coverColors[1];
+            c2 = g_coverColors[2];
+        }
 
-    uint8_t a = g_settings.mixAlpha;
-    uint8_t aMid = static_cast<uint8_t>(std::lround(a * 0.65));
-    uint8_t aHigh = static_cast<uint8_t>(std::lround(a * 0.35));
+        uint8_t a = g_settings.mixAlpha;
+        uint8_t aMid = static_cast<uint8_t>(std::lround(a * 0.65));
+        uint8_t aHigh = static_cast<uint8_t>(std::lround(a * 0.35));
 
-    if (g_specIsMix && g_specBrush) g_specBrush.Color(MakeColor(a, c0));
-    if (g_vcIsMix && g_vcBrush) g_vcBrush.Color(MakeColor(a, c0));
-    if (g_singleLineIsMix && g_singleLineBrush) g_singleLineBrush.Color(MakeColor(a, c0));
+        if (g_specIsMix && g_specBrush) g_specBrush.Color(MakeColor(a, c0));
+        if (g_vcIsMix && g_vcBrush) g_vcBrush.Color(MakeColor(a, c0));
+        if (g_singleLineIsMix && g_singleLineBrush) g_singleLineBrush.Color(MakeColor(a, c0));
 
-    if (g_mixTriLowBrush) g_mixTriLowBrush.Color(MakeColor(a, c0));
-    if (g_mixTriMidBrush) g_mixTriMidBrush.Color(MakeColor(aMid, c1));
-    if (g_mixTriHighBrush) g_mixTriHighBrush.Color(MakeColor(aHigh, c2));
+        if (g_mixTriLowBrush) g_mixTriLowBrush.Color(MakeColor(a, c0));
+        if (g_mixTriMidBrush) g_mixTriMidBrush.Color(MakeColor(aMid, c1));
+        if (g_mixTriHighBrush) g_mixTriHighBrush.Color(MakeColor(aHigh, c2));
+    } catch (...) {}
 }
 
 static Brush CloneTaskbarBrush(Brush const& src) {
@@ -1974,22 +1992,24 @@ static bool SyncStyleFromTaskbarStyler() {
         }
 
         // 2. Also check SystemTrayFrameGrid (often carries the theme's canonical Acrylic/CornerRadius, e.g. Squircle)
-        if (auto rootContent = g_rootGrid.XamlRoot().Content().try_as<FrameworkElement>()) {
-            if (auto tray = FindChildByName(rootContent, L"SystemTrayFrameGrid", 12)) {
-                if (auto trayPanel = tray.try_as<Panel>()) {
-                    auto bg = trayPanel.Background();
-                    if (bg) {
-                        if (!found || bg.try_as<AcrylicBrush>()) {
-                            sampledBg = bg;
-                            if (auto trayGrid = tray.try_as<Grid>()) {
-                                sampledRadius = trayGrid.CornerRadius();
-                                sampledBorderBrush = trayGrid.BorderBrush();
-                                sampledBorderThick = trayGrid.BorderThickness();
+        if (auto xr = g_rootGrid.XamlRoot()) {
+            if (auto rootContent = xr.Content().try_as<FrameworkElement>()) {
+                if (auto tray = FindChildByName(rootContent, L"SystemTrayFrameGrid", 12)) {
+                    if (auto trayPanel = tray.try_as<Panel>()) {
+                        auto bg = trayPanel.Background();
+                        if (bg) {
+                            if (!found || bg.try_as<AcrylicBrush>()) {
+                                sampledBg = bg;
+                                if (auto trayGrid = tray.try_as<Grid>()) {
+                                    sampledRadius = trayGrid.CornerRadius();
+                                    sampledBorderBrush = trayGrid.BorderBrush();
+                                    sampledBorderThick = trayGrid.BorderThickness();
+                                }
+                                if (sampledHeight < 20.0 && tray.ActualHeight() >= 20.0 && tray.ActualHeight() <= 56.0) {
+                                    sampledHeight = tray.ActualHeight();
+                                }
+                                found = true;
                             }
-                            if (sampledHeight < 20.0 && tray.ActualHeight() >= 20.0 && tray.ActualHeight() <= 56.0) {
-                                sampledHeight = tray.ActualHeight();
-                            }
-                            found = true;
                         }
                     }
                 }
@@ -2115,14 +2135,16 @@ static void UpdateVisualizerPosition() {
 
         // Compute right safe boundary before SystemTrayFrameGrid / clock
         double rightSafe = g_rootGrid.ActualWidth() - 4.0;
-        if (auto rootContent = g_rootGrid.XamlRoot().Content().try_as<FrameworkElement>()) {
-            if (auto tray = FindChildByName(rootContent, L"SystemTrayFrameGrid", 12)) {
-                try {
-                    if (tray.Visibility() == Visibility::Visible && tray.ActualWidth() > 1.0) {
-                        auto tp = tray.TransformToVisual(g_rootGrid).TransformPoint({0, 0});
-                        if (tp.X > 0.0) rightSafe = std::min(rightSafe, tp.X - 6.0);
-                    }
-                } catch (...) {}
+        if (auto xr = g_rootGrid.XamlRoot()) {
+            if (auto rootContent = xr.Content().try_as<FrameworkElement>()) {
+                if (auto tray = FindChildByName(rootContent, L"SystemTrayFrameGrid", 12)) {
+                    try {
+                        if (tray.Visibility() == Visibility::Visible && tray.ActualWidth() > 1.0) {
+                            auto tp = tray.TransformToVisual(g_rootGrid).TransformPoint({0, 0});
+                            if (tp.X > 0.0) rightSafe = std::min(rightSafe, tp.X - 6.0);
+                        }
+                    } catch (...) {}
+                }
             }
         }
 
@@ -2290,50 +2312,52 @@ static double EaseInOutCubic(double u) {
 static void ApplyIdleMorphVisuals(double t) {
     if (!g_vizCanvas || !g_spotifyLogo || !g_waitingText) return;
     if (std::abs(t - g_lastAppliedIdleT) < 0.0005) return;
-    g_lastAppliedIdleT = t;
+    try {
+        g_lastAppliedIdleT = t;
 
-    // Stage 1 [0.00 .. 0.42]: Visualizer collapses into center, Spotify logo morphs in at center
-    double pMorph = std::clamp(t / 0.42, 0.0, 1.0);
-    double eMorph = EaseOutCubic(pMorph);
+        // Stage 1 [0.00 .. 0.42]: Visualizer collapses into center, Spotify logo morphs in at center
+        double pMorph = std::clamp(t / 0.42, 0.0, 1.0);
+        double eMorph = EaseOutCubic(pMorph);
 
-    // Stage 2 [0.42 .. 0.76]: Spotify logo glides from center to left of the box
-    double pSlide = std::clamp((t - 0.42) / 0.34, 0.0, 1.0);
-    double eSlide = EaseInOutCubic(pSlide);
+        // Stage 2 [0.42 .. 0.76]: Spotify logo glides from center to left of the box
+        double pSlide = std::clamp((t - 0.42) / 0.34, 0.0, 1.0);
+        double eSlide = EaseInOutCubic(pSlide);
 
-    // Stage 3 [0.68 .. 1.00]: "Waiting for song..." fades & slides into view
-    double pText = std::clamp((t - 0.68) / 0.32, 0.0, 1.0);
-    double eText = EaseOutCubic(pText);
+        // Stage 3 [0.68 .. 1.00]: "Waiting for song..." fades & slides into view
+        double pText = std::clamp((t - 0.68) / 0.32, 0.0, 1.0);
+        double eText = EaseOutCubic(pText);
 
-    // Visualizer morph out/in
-    double vizOpacity = 1.0 - eMorph;
-    g_vizCanvas.Opacity(vizOpacity);
-    g_vizCanvas.Visibility(vizOpacity > 0.005 ? Visibility::Visible : Visibility::Collapsed);
-    if (g_vizScale) {
-        g_vizScale.ScaleX(1.0 - 0.78 * eMorph);
-        g_vizScale.ScaleY(1.0 - 0.25 * eMorph);
-    }
+        // Visualizer morph out/in
+        double vizOpacity = 1.0 - eMorph;
+        g_vizCanvas.Opacity(vizOpacity);
+        g_vizCanvas.Visibility(vizOpacity > 0.005 ? Visibility::Visible : Visibility::Collapsed);
+        if (g_vizScale) {
+            g_vizScale.ScaleX(1.0 - 0.78 * eMorph);
+            g_vizScale.ScaleY(1.0 - 0.25 * eMorph);
+        }
 
-    // Spotify logo morph in at center -> slide to left
-    double centerOffsetX = 0.0; // logo is horizontally centered in g_contentHost
-    double leftOffsetX = -(g_vizWidth * 0.5) + (g_logoSize * 0.5) + 3.0;
-    double logoX = centerOffsetX + (leftOffsetX - centerOffsetX) * eSlide;
-    double logoScale = 0.38 + 0.62 * eMorph;
-    double logoOpacity = eMorph;
+        // Spotify logo morph in at center -> slide to left
+        double centerOffsetX = 0.0;
+        double leftOffsetX = -(g_vizWidth * 0.5) + (g_logoSize * 0.5) + 3.0;
+        double logoX = centerOffsetX + (leftOffsetX - centerOffsetX) * eSlide;
+        double logoScale = 0.38 + 0.62 * eMorph;
+        double logoOpacity = eMorph;
 
-    g_spotifyLogo.Opacity(logoOpacity);
-    g_spotifyLogo.Visibility(logoOpacity > 0.005 ? Visibility::Visible : Visibility::Collapsed);
-    if (g_logoTransform) {
-        g_logoTransform.ScaleX(logoScale);
-        g_logoTransform.ScaleY(logoScale);
-        g_logoTransform.TranslateX(logoX);
-    }
+        g_spotifyLogo.Opacity(logoOpacity);
+        g_spotifyLogo.Visibility(logoOpacity > 0.005 ? Visibility::Visible : Visibility::Collapsed);
+        if (g_logoTransform) {
+            g_logoTransform.ScaleX(logoScale);
+            g_logoTransform.ScaleY(logoScale);
+            g_logoTransform.TranslateX(logoX);
+        }
 
-    // "Waiting for song..." text reveal
-    g_waitingText.Opacity(0.88 * eText);
-    g_waitingText.Visibility(eText > 0.005 ? Visibility::Visible : Visibility::Collapsed);
-    if (g_textTransform) {
-        g_textTransform.X(8.0 * (1.0 - eText));
-    }
+        // "Waiting for song..." text reveal
+        g_waitingText.Opacity(0.88 * eText);
+        g_waitingText.Visibility(eText > 0.005 ? Visibility::Visible : Visibility::Collapsed);
+        if (g_textTransform) {
+            g_textTransform.X(8.0 * (1.0 - eText));
+        }
+    } catch (...) {}
 }
 
 static void RemoveVisualizerFromUI() {
@@ -2386,119 +2410,126 @@ static void RemoveVisualizerFromUI() {
 static void OnVisualizerTick(WinrtIInspectable const&, WinrtIInspectable const&) {
     if (g_unloading || !g_capture || !g_vizContainer) return;
 
-    auto now = std::chrono::steady_clock::now();
-    double dtSec = std::chrono::duration<double>(now - g_lastTickTime).count();
-    g_lastTickTime = now;
-    dtSec = std::clamp(dtSec, 0.001, 0.1);
+    try {
+        auto now = std::chrono::steady_clock::now();
+        double dtSec = std::chrono::duration<double>(now - g_lastTickTime).count();
+        g_lastTickTime = now;
+        dtSec = std::clamp(dtSec, 0.001, 0.1);
 
-    if (++g_frameTickCounter >= 15) {
-        g_frameTickCounter = 0;
-        UpdateVisualizerPosition();
-    }
-    if (g_settings.followTaskbarStyler && (!g_stylerSyncedOnce || ++g_styleSyncCounter >= 180)) {
-        g_styleSyncCounter = 0;
-        if (SyncStyleFromTaskbarStyler()) {
+        if (++g_frameTickCounter >= 15) {
+            g_frameTickCounter = 0;
             UpdateVisualizerPosition();
         }
-    }
-
-    if (g_coverColorsDirty.exchange(false, std::memory_order_acq_rel)) {
-        RefreshMixBrushesFromPalette();
-    }
-
-    g_capture->getSnapshot(g_snap);
-
-    if (g_settings.hideWhenSilent) {
-        auto targetVis = g_snap.active ? Visibility::Visible : Visibility::Collapsed;
-        if (g_vizContainer.Visibility() != targetVis) {
-            g_vizContainer.Visibility(targetVis);
+        if (g_settings.followTaskbarStyler && (!g_stylerSyncedOnce || ++g_styleSyncCounter >= 180)) {
+            g_styleSyncCounter = 0;
+            if (SyncStyleFromTaskbarStyler()) {
+                UpdateVisualizerPosition();
+            }
         }
-        if (!g_snap.active) return;
-    } else if (g_settings.idleLogoSeconds > 0) {
-        if (g_snap.active) {
-            g_wasSilent = false;
-            if (g_idleAnimT > 0.0) {
-                // Reverse animation smoothly (~0.65s total) to reveal the visualizer
-                g_idleAnimT = std::max(0.0, g_idleAnimT - dtSec / 0.65);
-                ApplyIdleMorphVisuals(g_idleAnimT);
+
+        if (g_coverColorsDirty.exchange(false, std::memory_order_acq_rel)) {
+            RefreshMixBrushesFromPalette();
+        }
+
+        g_capture->getSnapshot(g_snap);
+
+        if (g_settings.hideWhenSilent) {
+            auto targetVis = g_snap.active ? Visibility::Visible : Visibility::Collapsed;
+            if (g_vizContainer.Visibility() != targetVis) {
+                g_vizContainer.Visibility(targetVis);
             }
-        } else {
-            if (!g_wasSilent) {
-                g_wasSilent = true;
-                g_silentSince = now;
-            }
-            double silentSec = std::chrono::duration<double>(now - g_silentSince).count();
-            if (silentSec >= static_cast<double>(g_settings.idleLogoSeconds)) {
-                if (g_idleAnimT < 1.0) {
-                    // Forward morph animation (~1.15s total): morph -> slide left -> show text
-                    g_idleAnimT = std::min(1.0, g_idleAnimT + dtSec / 1.15);
+            if (!g_snap.active) return;
+        } else if (g_settings.idleLogoSeconds > 0) {
+            if (g_snap.active) {
+                g_wasSilent = false;
+                if (g_idleAnimT > 0.0) {
+                    // Reverse animation smoothly (~0.65s total) to reveal the visualizer
+                    g_idleAnimT = std::max(0.0, g_idleAnimT - dtSec / 0.65);
                     ApplyIdleMorphVisuals(g_idleAnimT);
-                } else {
-                    // Fully idle: skip visualizer geometry updates (0% CPU)
-                    return;
+                }
+            } else {
+                if (!g_wasSilent) {
+                    g_wasSilent = true;
+                    g_silentSince = now;
+                }
+                double silentSec = std::chrono::duration<double>(now - g_silentSince).count();
+                if (silentSec >= static_cast<double>(g_settings.idleLogoSeconds)) {
+                    if (g_idleAnimT < 1.0) {
+                        // Forward morph animation (~1.15s total): morph -> slide left -> show text
+                        g_idleAnimT = std::min(1.0, g_idleAnimT + dtSec / 1.15);
+                        ApplyIdleMorphVisuals(g_idleAnimT);
+                    } else {
+                        // Fully idle: skip visualizer geometry updates (0% CPU)
+                        return;
+                    }
                 }
             }
         }
-    }
 
-    // If visualizer is completely morphed out, no need to update bar/line geometry
-    if (g_idleAnimT >= 0.42) return;
+        // If visualizer is completely morphed out, no need to update bar/line geometry
+        if (g_idleAnimT >= 0.42) return;
 
-    const int n = g_settings.barCount;
-    if (static_cast<int>(g_snap.bands.size()) != n) return;
+        const int n = g_settings.barCount;
+        if (static_cast<int>(g_snap.bands.size()) != n) return;
 
-    const double barH = g_vizHeight;
-    const double midY = barH * 0.5;
-    const double stepX = static_cast<double>(g_settings.barWidth + g_settings.barGap);
-    const double halfBar = static_cast<double>(g_settings.barWidth) * 0.5;
-    const double mirrorFactor = g_settings.mirrorY ? 0.5 : 1.0;
-    const double vcMinH = barH * (g_settings.vcMinScale / 100.0);
-    const double vcRangeH = barH * (std::max(0, g_settings.vcMaxScale - g_settings.vcMinScale) / 100.0);
-    const double waveTravel = barH * 0.28;
-    const double lineTravel = barH * 0.44;
+        const double barH = g_vizHeight;
+        const double midY = barH * 0.5;
+        const double stepX = static_cast<double>(g_settings.barWidth + g_settings.barGap);
+        const double halfBar = static_cast<double>(g_settings.barWidth) * 0.5;
+        const double mirrorFactor = g_settings.mirrorY ? 0.5 : 1.0;
+        const double vcMinH = barH * (g_settings.vcMinScale / 100.0);
+        const double vcRangeH = barH * (std::max(0, g_settings.vcMaxScale - g_settings.vcMinScale) / 100.0);
+        const double waveTravel = barH * 0.28;
+        const double lineTravel = barH * 0.44;
 
-    if (!g_specRects.empty()) {
-        for (int i = 0; i < n; ++i) {
-            double h = std::max(2.0, static_cast<double>(g_snap.bands[i]) * barH);
-            double y = (barH - h) * mirrorFactor;
-            g_specRects[i].Height(h);
-            Canvas::SetTop(g_specRects[i], y);
+        if (!g_specRects.empty() && static_cast<int>(g_specRects.size()) == n) {
+            for (int i = 0; i < n; ++i) {
+                double h = std::max(2.0, static_cast<double>(g_snap.bands[i]) * barH);
+                double y = (barH - h) * mirrorFactor;
+                g_specRects[i].Height(h);
+                Canvas::SetTop(g_specRects[i], y);
+            }
         }
-    }
 
-    if (!g_vcRects.empty()) {
-        const auto& waveSrc = g_vcIsMix ? g_snap.mixWaveform : g_snap.waveform;
-        for (int i = 0; i < n; ++i) {
-            double h = vcMinH + static_cast<double>(g_snap.bands[i]) * vcRangeH;
-            double y = midY + static_cast<double>(waveSrc[i]) * waveTravel - h * 0.5;
-            y = std::clamp(y, 0.0, std::max(0.0, barH - h));
-            g_vcRects[i].Height(h);
-            Canvas::SetTop(g_vcRects[i], y);
+        if (!g_vcRects.empty() && static_cast<int>(g_vcRects.size()) == n) {
+            const auto& waveSrc = g_vcIsMix ? g_snap.mixWaveform : g_snap.waveform;
+            if (static_cast<int>(waveSrc.size()) == n) {
+                for (int i = 0; i < n; ++i) {
+                    double h = vcMinH + static_cast<double>(g_snap.bands[i]) * vcRangeH;
+                    double y = midY + static_cast<double>(waveSrc[i]) * waveTravel - h * 0.5;
+                    y = std::clamp(y, 0.0, std::max(0.0, barH - h));
+                    g_vcRects[i].Height(h);
+                    Canvas::SetTop(g_vcRects[i], y);
+                }
+            }
         }
-    }
 
-    auto updatePoly = [&](XamlPolyline const& pl, const std::vector<float>& vals) {
-        if (!pl) return;
-        auto pts = pl.Points();
-        for (int i = 0; i < n; ++i) {
-            float x = static_cast<float>(halfBar + stepX * i);
-            float y = static_cast<float>(std::clamp(midY + static_cast<double>(vals[i]) * lineTravel, 1.0, barH - 1.0));
-            pts.SetAt(i, WinrtPoint{x, y});
+        auto updatePoly = [&](XamlPolyline const& pl, const std::vector<float>& vals) {
+            if (!pl || static_cast<int>(vals.size()) != n) return;
+            auto pts = pl.Points();
+            if (!pts || static_cast<int>(pts.Size()) != n) return;
+            for (int i = 0; i < n; ++i) {
+                float x = static_cast<float>(halfBar + stepX * i);
+                float y = static_cast<float>(std::clamp(midY + static_cast<double>(vals[i]) * lineTravel, 1.0, barH - 1.0));
+                pts.SetAt(i, WinrtPoint{x, y});
+            }
+        };
+
+        if (g_singleLine) {
+            updatePoly(g_singleLine, g_singleLineIsMix ? g_snap.mixWaveform : g_snap.waveform);
         }
-    };
-
-    if (g_singleLine) {
-        updatePoly(g_singleLine, g_singleLineIsMix ? g_snap.mixWaveform : g_snap.waveform);
-    }
-    if (g_triLow) {
-        updatePoly(g_triHigh, g_snap.waveHigh);
-        updatePoly(g_triMid, g_snap.waveMid);
-        updatePoly(g_triLow, g_snap.waveLow);
-    }
-    if (g_mixTriLow) {
-        updatePoly(g_mixTriHigh, g_snap.mixWaveHigh);
-        updatePoly(g_mixTriMid, g_snap.mixWaveMid);
-        updatePoly(g_mixTriLow, g_snap.mixWaveLow);
+        if (g_triLow) {
+            updatePoly(g_triHigh, g_snap.waveHigh);
+            updatePoly(g_triMid, g_snap.waveMid);
+            updatePoly(g_triLow, g_snap.waveLow);
+        }
+        if (g_mixTriLow) {
+            updatePoly(g_mixTriHigh, g_snap.mixWaveHigh);
+            updatePoly(g_mixTriMid, g_snap.mixWaveMid);
+            updatePoly(g_mixTriLow, g_snap.mixWaveLow);
+        }
+    } catch (...) {
+        // Never allow an uncaught WinRT exception to hit the noexcept ABI boundary
     }
 }
 
@@ -2769,12 +2800,14 @@ static void StartAudioCapture() {
 
 static void WINAPI TrayUI_StartTaskbar_Hook(void* pThis) {
     TrayUI_StartTaskbar_Original(pThis);
-    if (!g_unloading) {
-        if (HWND hWnd = FindTargetTaskbarWnd()) {
-            RunFromWindowThread(hWnd, [](void*) {
-                if (!g_unloading) InjectVisualizerIntoTaskbar();
-            }, nullptr);
-        }
+    if (!g_unloading && g_afterInitDone.load(std::memory_order_acquire)) {
+        try {
+            if (HWND hWnd = FindTargetTaskbarWnd()) {
+                RunFromWindowThread(hWnd, [](void*) {
+                    if (!g_unloading) InjectVisualizerIntoTaskbar();
+                }, nullptr);
+            }
+        } catch (...) {}
     }
 }
 
@@ -2799,6 +2832,7 @@ static bool HookTaskbarDllSymbols() {
 // -----------------------------------------------------------------------------
 BOOL Wh_ModInit() {
     g_unloading = false;
+    g_afterInitDone = false;
     g_taskbarWnd = nullptr;
     LoadSettings();
     if (!HookTaskbarDllSymbols()) {
@@ -2814,6 +2848,7 @@ void Wh_ModAfterInit() {
     g_coverStop = false;
     g_coverStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_coverThread = std::thread(CoverColorThreadMain);
+    g_afterInitDone.store(true, std::memory_order_release);
 
     if (HWND hWnd = FindTargetTaskbarWnd()) {
         RunFromWindowThread(hWnd, [](void*) {
@@ -2824,10 +2859,12 @@ void Wh_ModAfterInit() {
 
 void Wh_ModBeforeUninit() {
     g_unloading = true;
+    g_afterInitDone.store(false, std::memory_order_release);
 }
 
 void Wh_ModUninit() {
     g_unloading = true;
+    g_afterInitDone.store(false, std::memory_order_release);
 
     g_coverStop = true;
     if (g_coverStopEvent) SetEvent(g_coverStopEvent);
@@ -2837,10 +2874,14 @@ void Wh_ModUninit() {
         g_coverStopEvent = nullptr;
     }
 
+    bool uiCleaned = false;
     if (g_taskbarWnd) {
-        RunFromWindowThread(g_taskbarWnd, [](void*) {
+        uiCleaned = RunFromWindowThread(g_taskbarWnd, [](void*) {
             RemoveVisualizerFromUI();
         }, nullptr);
+    }
+    if (!uiCleaned) {
+        try { RemoveVisualizerFromUI(); } catch (...) {}
     }
 
     g_capture.reset();
